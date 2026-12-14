@@ -18,9 +18,9 @@ def test_iceberg_disclosed_quantity_and_stop_limit_trigger(tmp_path: Path) -> No
     buyer = ex.register_user("buyer", "StrongPass2!")
     stopper = ex.register_user("stopper", "StrongPass3!")
 
-    # Iceberg sell: 100 total, 20 disclosed on L2 book
+    # Iceberg sell: 60 total, 20 disclosed on L2 book (leaving 40 available for later orders)
     ice = ex.place_order(
-        seller["id"], "AAPL", "SELL", "LIMIT", 100, price_cents=10_000, disclosed_qty=20
+        seller["id"], "AAPL", "SELL", "LIMIT", 60, price_cents=10_000, disclosed_qty=20
     )["order"]
     assert ice["visible_qty"] == 20
     snap = ex.get_order_book("AAPL")
@@ -100,19 +100,19 @@ def test_password_reset_and_admin_bulk_csv_endpoints(tmp_path: Path) -> None:
         assert bc_res.json()["created"] == ["bulk_a", "bulk_b"]
 
         # Place an order as bulk_a, verify admin views & CSV export, then bulk delete
-        with TestClient(app) as bulk_client:
-            assert (
-                bulk_client.post("/api/auth/login", json={"username": "bulk_a", "password": "BulkPass1!"}).status_code
-                == 200
-            )
-            assert (
-                bulk_client.post(
-                    "/api/orders",
-                    json={"symbol": "NVDA", "side": "BUY", "order_type": "LIMIT", "quantity": 5, "price": "120.00"},
-                ).status_code
-                == 201
-            )
-            assert bulk_client.get("/api/export/my-orders.csv").status_code == 200
+        bulk_client = TestClient(app)
+        assert (
+            bulk_client.post("/api/auth/login", json={"username": "bulk_a", "password": "BulkPass1!"}).status_code
+            == 200
+        )
+        assert (
+            bulk_client.post(
+                "/api/orders",
+                json={"symbol": "NVDA", "side": "BUY", "order_type": "LIMIT", "quantity": 5, "price": "120.00"},
+            ).status_code
+            == 201
+        )
+        assert bulk_client.get("/api/export/my-orders.csv").status_code == 200
 
         assert len(admin_client.get("/api/admin/orders").json()["orders"]) == 1
         assert admin_client.get("/api/admin/export/orders.csv").status_code == 200
