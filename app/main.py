@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.auth import create_session_token, verify_session_token
+from app.auth import create_reset_token, create_session_token, verify_reset_token, verify_session_token
 from app.config import SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, SUPPORTED_SYMBOLS, get_db_path
 from app.db import get_connection, init_db
 from app.engine import (
@@ -32,6 +32,21 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 class AuthPayload(BaseModel):
     username: str = Field(min_length=3, max_length=32)
     password: str = Field(min_length=8, max_length=128)
+    email: str | None = Field(default=None, max_length=120)
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ResetRequestPayload(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+
+
+class ResetConfirmPayload(BaseModel):
+    token: str = Field(min_length=10)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class PlaceOrderPayload(BaseModel):
@@ -40,6 +55,8 @@ class PlaceOrderPayload(BaseModel):
     order_type: str
     quantity: int = Field(gt=0, le=1_000_000)
     price: str | float | int | None = None
+    stop_price: str | float | int | None = None
+    disclosed_qty: int | None = Field(default=None, gt=0, le=1_000_000)
 
 
 class ModifyOrderPayload(BaseModel):
@@ -141,6 +158,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
         return int(payload["uid"])
 
+    def require_admin_id(user_id: int = Depends(get_current_user_id)) -> int:
+        user = exchange.get_user_portfolio(user_id)
+        if not user.get("is_admin"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required.")
+        return user_id
+
     async def broadcast_market_update(symbol: str, new_trades: list[dict[str, Any]] | None = None) -> None:
         payload = {
             "type": "book_update",
@@ -165,7 +188,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
     async def register(payload: AuthPayload, request: Request, response: Response) -> dict[str, Any]:
-        user = exchange.register_user(payload.username, payload.password)
+        user = exchange.register_user(payload.username, payload.password, email=payload.email)
         _set_session_cookie(response, request, user["id"], user["username"])
         return {"user": user}
 
@@ -180,6 +203,30 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         response.headers["Clear-Site-Data"] = '"cookies", "storage", "cache"'
         return {"status": "logged_out"}
+
+    @app.post("/api/auth/change-password")
+    async def change_password(
+        payload: ChangePasswordPayload,
+        user_id: int = Depends(get_current_user_id),
+    ) -> dict[str, str]:
+        exchange.change_password(user_id, payload.current_password, payload.new_password)
+        return {"status": "password_updated"}
+
+    @app.post("/api/auth/request-reset")
+    async def request_password_reset(payload: ResetRequestPayload) -> dict[str, Any]:
+        user = exchange.find_user_by_username(payload.username)
+        if user is None:
+            raise NotFoundError("Account not found for that username.")
+        token = create_reset_token(int(user["id"]), user["username"])
+        return {"status": "reset_token_issued", "reset_token": token, "expires_in_seconds": 900}
+
+    @app.post("/api/auth/reset-password")
+    async def confirm_password_reset(payload: ResetConfirmPayload) -> dict[str, str]:
+        data = verify_reset_token(payload.token)
+        if data is None or "uid" not in data:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset token.")
+        exchange.reset_password_for_user(int(data["uid"]), payload.new_password)
+        return {"status": "password_reset"}
 
     @app.get("/api/me")
     async def get_me(user_id: int = Depends(get_current_user_id)) -> dict[str, Any]:
@@ -208,6 +255,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         user_id: int = Depends(get_current_user_id),
     ) -> dict[str, Any]:
         price_cents = _dollars_to_cents(payload.price)
+        stop_price_cents = _dollars_to_cents(payload.stop_price)
         result = exchange.place_order(
             user_id=user_id,
             symbol=payload.symbol,
@@ -215,6 +263,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             order_type=payload.order_type,
             quantity=payload.quantity,
             price_cents=price_cents,
+            stop_price_cents=stop_price_cents,
+            disclosed_qty=payload.disclosed_qty,
         )
         sym = result["order"]["symbol"]
         await broadcast_market_update(sym, result["trades"])
@@ -286,6 +336,97 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{sym}_trades.csv"'},
         )
+
+    @app.get("/api/export/my-orders.csv")
+    async def export_my_orders_csv(user_id: int = Depends(get_current_user_id)) -> StreamingResponse:
+        orders = exchange.get_user_orders(user_id, limit=500)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["order_id", "symbol", "side", "type", "price", "stop_price", "quantity", "disclosed_qty", "filled_qty", "status", "created_at"])
+        for o in orders:
+            writer.writerow([
+                o["id"], o["symbol"], o["side"], o["order_type"],
+                f"{o['price']:.2f}" if o["price"] is not None else "",
+                f"{o['stop_price']:.2f}" if o.get("stop_price") is not None else "",
+                o["quantity"], o.get("disclosed_qty") or "", o["filled_qty"], o["status"], o["created_at"],
+            ])
+        buf.seek(0)
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="my_orders.csv"'},
+        )
+
+    # Admin-only endpoints
+    @app.get("/api/admin/users")
+    async def admin_list_users(_admin_id: int = Depends(require_admin_id)) -> dict[str, Any]:
+        return {"users": exchange.list_all_users()}
+
+    @app.get("/api/admin/orders")
+    async def admin_list_orders(
+        symbol: str | None = None,
+        _admin_id: int = Depends(require_admin_id),
+    ) -> dict[str, Any]:
+        return {"orders": exchange.list_all_orders(symbol=symbol)}
+
+    @app.get("/api/admin/export/orders.csv")
+    async def admin_export_orders_csv(_admin_id: int = Depends(require_admin_id)) -> StreamingResponse:
+        orders = exchange.list_all_orders(limit=1000)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["order_id", "username", "symbol", "side", "type", "price", "stop_price", "quantity", "disclosed_qty", "filled_qty", "status", "created_at"])
+        for o in orders:
+            writer.writerow([
+                o["id"], o["username"], o["symbol"], o["side"], o["order_type"],
+                f"{o['price']:.2f}" if o["price"] is not None else "",
+                f"{o['stop_price']:.2f}" if o.get("stop_price") is not None else "",
+                o["quantity"], o.get("disclosed_qty") or "", o["filled_qty"], o["status"], o["created_at"],
+            ])
+        buf.seek(0)
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="all_exchange_orders.csv"'},
+        )
+
+    @app.post("/api/admin/users/bulk-create")
+    async def admin_bulk_create_users(
+        file: UploadFile = File(...),
+        _admin_id: int = Depends(require_admin_id),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or "username" not in [f.strip().lower() for f in reader.fieldnames]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CSV must include header columns: username, password (optional: email, cash, is_admin).",
+            )
+        normalized_rows = [{k.strip().lower(): v for k, v in row.items() if k} for row in reader]
+        return exchange.bulk_create_users(normalized_rows)
+
+    @app.post("/api/admin/users/bulk-delete")
+    async def admin_bulk_delete_users(
+        file: UploadFile = File(...),
+        admin_id: int = Depends(require_admin_id),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or "username" not in [f.strip().lower() for f in reader.fieldnames]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="CSV must include a 'username' header column.",
+            )
+        usernames = []
+        for row in reader:
+            norm = {k.strip().lower(): v for k, v in row.items() if k}
+            if norm.get("username"):
+                usernames.append(norm["username"])
+        result = exchange.bulk_delete_users(usernames, acting_admin_id=admin_id)
+        for sym in SUPPORTED_SYMBOLS:
+            await broadcast_market_update(sym)
+        return result
 
     @app.websocket("/ws/{symbol}")
     async def market_ws(websocket: WebSocket, symbol: str) -> None:

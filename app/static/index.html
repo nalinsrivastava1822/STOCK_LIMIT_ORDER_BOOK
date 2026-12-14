@@ -66,7 +66,8 @@
           <h2 id="auth-heading">Account Access</h2>
           <div class="mode-switch" role="group" aria-label="Authentication mode">
             <button id="mode-login-btn" type="button" class="btn btn-tab is-active" aria-pressed="true">Sign in</button>
-            <button id="mode-register-btn" type="button" class="btn btn-tab" aria-pressed="false">Create account</button>
+            <button id="mode-register-btn" type="button" class="btn btn-tab" aria-pressed="false">Register</button>
+            <button id="mode-reset-btn" type="button" class="btn btn-tab" aria-pressed="false">Reset</button>
           </div>
         </div>
 
@@ -96,8 +97,21 @@
             </div>
           </div>
 
+          <div id="auth-email-field" class="field" hidden>
+            <label for="auth-email">Email (Optional)</label>
+            <input type="email" id="auth-email" name="email" autocomplete="email" aria-invalid="false">
+          </div>
+
+          <div id="auth-token-field" class="field" hidden>
+            <label for="auth-reset-token">Reset Token <span aria-hidden="true">*</span></label>
+            <div class="password-row">
+              <input type="text" id="auth-reset-token" name="reset_token" autocomplete="off" aria-invalid="false">
+              <button id="issue-reset-token-btn" type="button" class="btn btn-secondary btn-sm">Get Token</button>
+            </div>
+          </div>
+
           <div class="field">
-            <label for="auth-password">Password <span aria-hidden="true">*</span></label>
+            <label id="auth-password-label" for="auth-password">Password <span aria-hidden="true">*</span></label>
             <span id="auth-password-hint" class="hint">At least 8 characters.</span>
             <div class="password-row">
               <input
@@ -151,13 +165,31 @@
 
           <fieldset class="segmented-fieldset">
             <legend>Order Type</legend>
-            <div class="segmented-options">
+            <div class="segmented-options segmented-options-3">
               <input type="radio" id="type-limit" name="order_type" value="LIMIT" checked>
               <label for="type-limit" class="seg-label">Limit</label>
               <input type="radio" id="type-market" name="order_type" value="MARKET">
               <label for="type-market" class="seg-label">Market</label>
+              <input type="radio" id="type-stop-limit" name="order_type" value="STOP_LIMIT">
+              <label for="type-stop-limit" class="seg-label">Stop-Limit</label>
             </div>
           </fieldset>
+
+          <div id="stop-price-field" class="field" hidden>
+            <label for="order-stop-price">Stop Trigger Price (USD) <span aria-hidden="true">*</span></label>
+            <input
+              type="text"
+              id="order-stop-price"
+              name="stop_price"
+              inputmode="decimal"
+              pattern="^\d+(\.\d{1,2})?$"
+              aria-invalid="false"
+              data-error="order-stop-error"
+            >
+            <div id="order-stop-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a positive stop trigger price (max 2 decimals).
+            </div>
+          </div>
 
           <div id="price-field" class="field">
             <label for="order-price">Limit Price (USD) <span aria-hidden="true">*</span></label>
@@ -199,6 +231,20 @@
             </div>
           </div>
 
+          <div id="disclosed-field" class="field">
+            <label for="order-disclosed">Disclosed Qty (Optional Iceberg)</label>
+            <span id="order-disclosed-hint" class="hint">Show only part of your order on the public L2 book</span>
+            <input
+              type="text"
+              id="order-disclosed"
+              name="disclosed_qty"
+              inputmode="numeric"
+              pattern="^[1-9]\d*$"
+              aria-describedby="order-disclosed-hint"
+              aria-invalid="false"
+            >
+          </div>
+
           <div id="order-feedback" class="form-feedback" role="status" aria-live="polite"></div>
 
           <button id="order-submit-btn" type="submit" class="btn btn-primary btn-block">Submit Buy Order</button>
@@ -236,6 +282,46 @@
               </tr>
             </thead>
             <tbody id="positions-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="admin-card" class="card" hidden>
+        <div class="card-header">
+          <h2>Admin Operations</h2>
+          <a class="btn btn-secondary btn-sm" href="/api/admin/export/orders.csv">Export All Orders CSV</a>
+        </div>
+
+        <div class="admin-forms">
+          <form id="bulk-create-form" action="/api/admin/users/bulk-create" method="POST" enctype="multipart/form-data">
+            <div class="field">
+              <label for="bulk-create-file">Bulk Create Users (CSV: username,password,email,cash)</label>
+              <input type="file" id="bulk-create-file" name="file" accept=".csv" required>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">Upload &amp; Create Users</button>
+          </form>
+
+          <form id="bulk-delete-form" action="/api/admin/users/bulk-delete" method="POST" enctype="multipart/form-data">
+            <div class="field">
+              <label for="bulk-delete-file">Bulk Delete Users (CSV: username)</label>
+              <input type="file" id="bulk-delete-file" name="file" accept=".csv" required>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">Upload &amp; Delete Users</button>
+          </form>
+        </div>
+        <div id="admin-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+        <div tabindex="0" role="region" aria-label="Registered users" class="table-wrapper compact-table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Role</th>
+                <th class="num">Cash</th>
+                <th class="num">Active</th>
+              </tr>
+            </thead>
+            <tbody id="admin-users-tbody"></tbody>
           </table>
         </div>
       </article>
@@ -295,6 +381,7 @@
           <h2 id="trades-heading">Recent Trades</h2>
           <span class="hint">Real-time feed</span>
         </div>
+        <div id="trade-sparkline-host" class="sparkline-host" aria-label="Trade price sparkline"></div>
         <div tabindex="0" role="region" aria-labelledby="trades-heading" class="table-wrapper">
           <table class="data-table trades-table">
             <thead>
@@ -312,7 +399,7 @@
       <article id="my-orders-card" class="card" hidden>
         <div class="card-header">
           <h2 id="my-orders-heading">My Orders</h2>
-          <span class="hint">Active &amp; recent</span>
+          <a class="btn btn-secondary btn-sm" href="/api/export/my-orders.csv">Export CSV</a>
         </div>
         <div tabindex="0" role="region" aria-labelledby="my-orders-heading" class="table-wrapper">
           <table class="data-table my-orders-table">
@@ -328,6 +415,46 @@
               </tr>
             </thead>
             <tbody id="my-orders-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="admin-card" class="card" hidden>
+        <div class="card-header">
+          <h2>Admin Operations</h2>
+          <a class="btn btn-secondary btn-sm" href="/api/admin/export/orders.csv">Export All Orders CSV</a>
+        </div>
+
+        <div class="admin-forms">
+          <form id="bulk-create-form" action="/api/admin/users/bulk-create" method="POST" enctype="multipart/form-data">
+            <div class="field">
+              <label for="bulk-create-file">Bulk Create Users (CSV: username,password,email,cash)</label>
+              <input type="file" id="bulk-create-file" name="file" accept=".csv" required>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">Upload &amp; Create Users</button>
+          </form>
+
+          <form id="bulk-delete-form" action="/api/admin/users/bulk-delete" method="POST" enctype="multipart/form-data">
+            <div class="field">
+              <label for="bulk-delete-file">Bulk Delete Users (CSV: username)</label>
+              <input type="file" id="bulk-delete-file" name="file" accept=".csv" required>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm">Upload &amp; Delete Users</button>
+          </form>
+        </div>
+        <div id="admin-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+        <div tabindex="0" role="region" aria-label="Registered users" class="table-wrapper compact-table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Role</th>
+                <th class="num">Cash</th>
+                <th class="num">Active</th>
+              </tr>
+            </thead>
+            <tbody id="admin-users-tbody"></tbody>
           </table>
         </div>
       </article>

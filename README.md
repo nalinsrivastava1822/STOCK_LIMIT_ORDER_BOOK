@@ -2,25 +2,23 @@
 
 **Author:** Nalin
 
-EquiBook is an original full-stack stock exchange simulator built with **Python**, **FastAPI**, **WebSockets**, and **SQLite**, featuring an in-process **price-time priority (FIFO) limit order book matching engine** and a real-time dark/light trading interface.
+EquiBook is an original full-stack stock exchange simulator built with **Python**, **FastAPI**, **WebSockets**, and **SQLite**, featuring an in-process **price-time priority (FIFO) limit order book matching engine**, **Stop-Limit & Iceberg (disclosed quantity) orders**, **admin bulk CSV management**, and a real-time dark/light trading interface.
 
 ## Features
 
-- **Price-Time Priority Matching Engine**
-  - Supports **Limit** and **Market** orders (`BUY` / `SELL`), partial fills, and multi-level book sweeps.
+- **Price-Time Priority Matching Engine ([engine.py](app/engine.py))**
+  - Supports **Limit**, **Market**, and **Stop-Limit** (`BUY` / `SELL`) orders, partial fills, and multi-level sweeps.
+  - Supports **Iceberg / Disclosed Quantity** (`disclosed_qty`) so large limit orders reveal only a chosen visible quantity on the public L2 book.
   - Integer-cent internal accounting (`price_cents`) eliminates floating-point rounding errors.
-  - Atomic cash & share reservations prevent overspending or overselling across open orders, and refund price improvement automatically on fills.
-  - **Order Cancel & Modify**: Cancelling releases reserved funds/shares immediately; reducing size at the same price preserves FIFO queue priority, while changing price or increasing quantity re-queues and re-matches.
-- **SQLite Persistence & Recovery**
-  - Users, positions, orders, and executed trades persist in SQLite (`WAL` mode).
-  - Open and partially filled orders reload in sequence order on server startup to restore the live book.
-- **Real-Time WebSocket Feed**
-  - Per-symbol WebSocket streams (`/ws/{symbol}`) push updated L2 order book depth and recent trades immediately on every order event.
-- **Authentication & Portfolio Management**
-  - PBKDF2-HMAC-SHA256 password hashing and HMAC-SHA256 signed `HttpOnly` session cookies.
-  - New accounts start with `$100,000.00` cash and `100` shares per ticker (`AAPL`, `MSFT`, `GOOGL`, `NVDA`, `TSLA`).
-- **CSV Export**
-  - Download live L2 order book snapshots and trade history per ticker as CSV.
+  - Atomic cash & share reservations prevent overspending or overselling across open/stop orders and refund price improvement automatically on fills.
+  - **Order Cancel & Modify:** Cancelling releases reserved funds/shares immediately; reducing size at the same price preserves FIFO queue priority, while changing price or increasing quantity re-queues and re-matches.
+- **SQLite Persistence & Recovery ([db.py](app/db.py))**
+  - Users, positions, orders (`OPEN`, `PARTIAL`, `STOP_PENDING`, `FILLED`, `CANCELLED`), and executed trades persist in SQLite (`WAL` mode) and reload in sequence order on startup.
+- **Real-Time WebSocket Feed & Visual Depth ([ws.py](app/ws.py), [static/](app/static/))**
+  - Per-symbol WebSocket streams (`/ws/{symbol}`) push updated L2 order book depth bars, trade price sparkline, and trade tape on every order event.
+- **User Auth, Password Reset & Admin Operations ([auth.py](app/auth.py), [main.py](app/main.py))**
+  - PBKDF2-HMAC-SHA256 password hashing, HMAC-SHA256 `HttpOnly` session cookies, authenticated password change, and self-service password reset tokens.
+  - **Admin Panel:** Bulk create and bulk delete users via CSV upload, inspect all exchange users and orders, and export order book, trade tape, personal orders, and exchange-wide order logs as CSV.
 
 ## Project Structure
 
@@ -28,17 +26,18 @@ EquiBook is an original full-stack stock exchange simulator built with **Python*
 stock-limit-order-book/
 ├── app/
 │   ├── __init__.py
-│   ├── auth.py        # PBKDF2 password hashing & HMAC session tokens
+│   ├── auth.py        # PBKDF2 hashing, HMAC session & password-reset tokens
 │   ├── config.py      # Supported symbols, initial balances, DB path config
-│   ├── db.py          # SQLite schema & connection setup
-│   ├── engine.py      # Price-time priority Limit Order Book & matching engine
-│   ├── main.py        # FastAPI routes, security headers, WebSocket endpoint
+│   ├── db.py          # SQLite schema & migration setup
+│   ├── engine.py      # Price-time priority LOB, Stop-Limit, Iceberg & Admin logic
+│   ├── main.py        # FastAPI REST, Admin CSV, Export & WebSocket endpoints
 │   ├── ws.py          # Per-symbol WebSocket connection manager
 │   └── static/
 │       ├── index.html
 │       ├── styles.css
 │       └── app.js
 ├── tests/
+│   ├── test_advanced.py
 │   ├── test_api.py
 │   └── test_engine.py
 ├── LICENSE
@@ -62,7 +61,7 @@ stock-limit-order-book/
    uvicorn app.main:app --reload
    ```
 4. **Open in your browser:**
-   Navigate to `http://127.0.0.1:8000/`.
+   Navigate to `http://127.0.0.1:8000/`. (The first registered account automatically receives Admin access for testing the Admin CSV panel.)
 
 ## Running Tests
 

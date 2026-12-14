@@ -47,6 +47,13 @@ class OrderEntry:
     status: str
     created_at: str
     updated_at: str
+    stop_price_cents: int | None = None
+    disclosed_qty: int | None = None
+
+    def visible_qty(self) -> int:
+        if self.disclosed_qty is None:
+            return self.remaining_qty
+        return min(self.remaining_qty, self.disclosed_qty)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,7 +65,11 @@ class OrderEntry:
             "order_type": self.order_type,
             "price": round(self.price_cents / 100, 2) if self.price_cents is not None else None,
             "price_cents": self.price_cents,
+            "stop_price": round(self.stop_price_cents / 100, 2) if self.stop_price_cents is not None else None,
+            "stop_price_cents": self.stop_price_cents,
             "quantity": self.quantity,
+            "disclosed_qty": self.disclosed_qty,
+            "visible_qty": self.visible_qty(),
             "filled_qty": self.filled_qty,
             "remaining_qty": self.remaining_qty,
             "status": self.status,
@@ -81,6 +92,13 @@ class SymbolOrderBook:
         self._bid_heap: list[int] = []  # stores -price_cents
         self._ask_heap: list[int] = []  # stores +price_cents
         self.orders: dict[int, OrderEntry] = {}
+        self.stop_orders: dict[int, OrderEntry] = {}
+
+    def add_stop_order(self, order: OrderEntry) -> None:
+        self.stop_orders[order.id] = order
+
+    def remove_stop_order(self, order_id: int) -> OrderEntry | None:
+        return self.stop_orders.pop(order_id, None)
 
     def add_resting(self, order: OrderEntry) -> None:
         assert order.price_cents is not None and order.remaining_qty > 0
@@ -137,7 +155,7 @@ class SymbolOrderBook:
             {
                 "price_cents": p,
                 "price": round(p / 100, 2),
-                "quantity": sum(o.remaining_qty for o in self.bids[p]),
+                "quantity": sum(o.visible_qty() for o in self.bids[p]),
                 "order_count": len(self.bids[p]),
             }
             for p in bid_prices
@@ -146,7 +164,7 @@ class SymbolOrderBook:
             {
                 "price_cents": p,
                 "price": round(p / 100, 2),
-                "quantity": sum(o.remaining_qty for o in self.asks[p]),
+                "quantity": sum(o.visible_qty() for o in self.asks[p]),
                 "order_count": len(self.asks[p]),
             }
             for p in ask_prices
@@ -176,6 +194,25 @@ class ExchangeService:
         self._next_seq = 1
         self._load_open_orders()
 
+    def _row_to_order(self, r: sqlite3.Row) -> OrderEntry:
+        return OrderEntry(
+            id=r["id"],
+            seq=r["seq"],
+            user_id=r["user_id"],
+            symbol=r["symbol"],
+            side=r["side"],
+            order_type=r["order_type"],
+            price_cents=r["price_cents"],
+            stop_price_cents=r["stop_price_cents"],
+            quantity=r["quantity"],
+            disclosed_qty=r["disclosed_qty"],
+            filled_qty=r["filled_qty"],
+            remaining_qty=r["remaining_qty"],
+            status=r["status"],
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
+
     def _load_open_orders(self) -> None:
         with self._lock:
             row = self.conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orders").fetchone()
@@ -186,62 +223,39 @@ class ExchangeService:
 
             rows = self.conn.execute(
                 """
-                SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                       quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                       quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                 FROM orders
-                WHERE status IN ('OPEN', 'PARTIAL') AND remaining_qty > 0
+                WHERE status IN ('OPEN', 'PARTIAL', 'STOP_PENDING') AND remaining_qty > 0
                 ORDER BY seq ASC
                 """
             ).fetchall()
             for r in rows:
                 if r["symbol"] in self.books:
-                    entry = OrderEntry(
-                        id=r["id"],
-                        seq=r["seq"],
-                        user_id=r["user_id"],
-                        symbol=r["symbol"],
-                        side=r["side"],
-                        order_type=r["order_type"],
-                        price_cents=r["price_cents"],
-                        quantity=r["quantity"],
-                        filled_qty=r["filled_qty"],
-                        remaining_qty=r["remaining_qty"],
-                        status=r["status"],
-                        created_at=r["created_at"],
-                        updated_at=r["updated_at"],
-                    )
-                    self.books[r["symbol"]].add_resting(entry)
+                    entry = self._row_to_order(r)
+                    if entry.status == "STOP_PENDING":
+                        self.books[r["symbol"]].add_stop_order(entry)
+                    else:
+                        self.books[r["symbol"]].add_resting(entry)
 
     def _reload_symbol(self, symbol: str) -> None:
         book = SymbolOrderBook(symbol)
         rows = self.conn.execute(
             """
-            SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                   quantity, filled_qty, remaining_qty, status, created_at, updated_at
+            SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                   quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
             FROM orders
-            WHERE symbol = ? AND status IN ('OPEN', 'PARTIAL') AND remaining_qty > 0
+            WHERE symbol = ? AND status IN ('OPEN', 'PARTIAL', 'STOP_PENDING') AND remaining_qty > 0
             ORDER BY seq ASC
             """,
             (symbol,),
         ).fetchall()
         for r in rows:
-            book.add_resting(
-                OrderEntry(
-                    id=r["id"],
-                    seq=r["seq"],
-                    user_id=r["user_id"],
-                    symbol=r["symbol"],
-                    side=r["side"],
-                    order_type=r["order_type"],
-                    price_cents=r["price_cents"],
-                    quantity=r["quantity"],
-                    filled_qty=r["filled_qty"],
-                    remaining_qty=r["remaining_qty"],
-                    status=r["status"],
-                    created_at=r["created_at"],
-                    updated_at=r["updated_at"],
-                )
-            )
+            entry = self._row_to_order(r)
+            if entry.status == "STOP_PENDING":
+                book.add_stop_order(entry)
+            else:
+                book.add_resting(entry)
         self.books[symbol] = book
 
     def _validate_symbol(self, symbol: str) -> str:
@@ -250,12 +264,21 @@ class ExchangeService:
             raise ValidationError(f"Unsupported symbol '{symbol}'. Supported: {', '.join(SUPPORTED_SYMBOLS)}.")
         return sym
 
-    def register_user(self, username: str, password: str) -> dict[str, Any]:
+    def register_user(
+        self,
+        username: str,
+        password: str,
+        email: str | None = None,
+        is_admin: bool | None = None,
+        cash_cents: int | None = None,
+    ) -> dict[str, Any]:
         clean_user = username.strip()
         if len(clean_user) < 3 or len(clean_user) > 32 or not clean_user.replace("_", "").replace("-", "").isalnum():
             raise ValidationError("Username must be 3-32 characters (letters, numbers, '_' or '-').")
         if len(password) < 8:
             raise ValidationError("Password must be at least 8 characters long.")
+        clean_email = email.strip() if email else None
+        starting_cash = INITIAL_CASH_CENTS if cash_cents is None else max(0, int(cash_cents))
 
         pw_hash = hash_password(password)
         now = _now_iso()
@@ -267,13 +290,19 @@ class ExchangeService:
             if existing is not None:
                 raise ValidationError("Username is already registered.")
 
+            if is_admin is None:
+                total_users = int(self.conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"])
+                admin_flag = 1 if total_users == 0 else 0
+            else:
+                admin_flag = 1 if is_admin else 0
+
             try:
                 cur = self.conn.execute(
                     """
-                    INSERT INTO users (username, password_hash, cash_cents, reserved_cash_cents, created_at)
-                    VALUES (?, ?, ?, 0, ?)
+                    INSERT INTO users (username, email, password_hash, is_admin, cash_cents, reserved_cash_cents, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
                     """,
-                    (clean_user, pw_hash, INITIAL_CASH_CENTS, now),
+                    (clean_user, clean_email, pw_hash, admin_flag, starting_cash, now),
                 )
                 user_id = int(cur.lastrowid)
                 for sym in SUPPORTED_SYMBOLS:
@@ -299,10 +328,172 @@ class ExchangeService:
             raise AuthenticationError("Invalid username or password.")
         return self.get_user_portfolio(int(row["id"]))
 
+    def find_user_by_username(self, username: str) -> dict[str, Any] | None:
+        clean_user = username.strip()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, username, email, is_admin FROM users WHERE username = ?",
+                (clean_user,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def change_password(self, user_id: int, current_password: str, new_password: str) -> None:
+        if len(new_password) < 8:
+            raise ValidationError("New password must be at least 8 characters long.")
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, password_hash FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("User not found.")
+            if not verify_password(current_password, row["password_hash"]):
+                raise AuthenticationError("Current password is incorrect.")
+            self.conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(new_password), user_id),
+            )
+            self.conn.commit()
+
+    def reset_password_for_user(self, user_id: int, new_password: str) -> None:
+        if len(new_password) < 8:
+            raise ValidationError("New password must be at least 8 characters long.")
+        with self._lock:
+            row = self.conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("User not found.")
+            self.conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(new_password), user_id),
+            )
+            self.conn.commit()
+
+    def list_all_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT u.id, u.username, u.email, u.is_admin, u.cash_cents, u.reserved_cash_cents, u.created_at,
+                       (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id AND o.status IN ('OPEN', 'PARTIAL', 'STOP_PENDING')) AS active_orders
+                FROM users u
+                ORDER BY u.id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "username": r["username"],
+                "email": r["email"],
+                "is_admin": bool(r["is_admin"]),
+                "cash": round(int(r["cash_cents"]) / 100, 2),
+                "reserved_cash": round(int(r["reserved_cash_cents"]) / 100, 2),
+                "active_orders": int(r["active_orders"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def list_all_orders(self, symbol: str | None = None, limit: int = 250) -> list[dict[str, Any]]:
+        with self._lock:
+            if symbol is not None:
+                sym = self._validate_symbol(symbol)
+                rows = self.conn.execute(
+                    """
+                    SELECT o.id, o.seq, o.user_id, u.username, o.symbol, o.side, o.order_type,
+                           o.price_cents, o.stop_price_cents, o.quantity, o.disclosed_qty,
+                           o.filled_qty, o.remaining_qty, o.status, o.created_at, o.updated_at
+                    FROM orders o
+                    JOIN users u ON u.id = o.user_id
+                    WHERE o.symbol = ?
+                    ORDER BY o.id DESC
+                    LIMIT ?
+                    """,
+                    (sym, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """
+                    SELECT o.id, o.seq, o.user_id, u.username, o.symbol, o.side, o.order_type,
+                           o.price_cents, o.stop_price_cents, o.quantity, o.disclosed_qty,
+                           o.filled_qty, o.remaining_qty, o.status, o.created_at, o.updated_at
+                    FROM orders o
+                    JOIN users u ON u.id = o.user_id
+                    ORDER BY o.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        out = []
+        for r in rows:
+            d = self._row_to_order(r).to_dict()
+            d["username"] = r["username"]
+            out.append(d)
+        return out
+
+    def bulk_create_users(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        created: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for idx, item in enumerate(rows, start=1):
+            uname = str(item.get("username") or "").strip()
+            pwd = str(item.get("password") or "")
+            email = str(item.get("email") or "").strip() or None
+            raw_admin = str(item.get("is_admin") or "").strip().lower()
+            is_admin = raw_admin in {"1", "true", "yes"}
+            raw_cash = item.get("cash")
+            cash_cents: int | None = None
+            if raw_cash is not None and str(raw_cash).strip() != "":
+                try:
+                    cash_cents = int(round(float(str(raw_cash).strip()) * 100))
+                except ValueError:
+                    skipped.append({"row": str(idx), "username": uname, "reason": "Invalid cash value"})
+                    continue
+            try:
+                self.register_user(
+                    username=uname,
+                    password=pwd,
+                    email=email,
+                    is_admin=is_admin,
+                    cash_cents=cash_cents,
+                )
+                created.append(uname)
+            except ExchangeError as exc:
+                skipped.append({"row": str(idx), "username": uname, "reason": str(exc)})
+        return {"created": created, "skipped": skipped}
+
+    def bulk_delete_users(self, usernames: list[str], acting_admin_id: int) -> dict[str, Any]:
+        deleted: list[str] = []
+        skipped: list[dict[str, str]] = []
+        with self._lock:
+            for raw_name in usernames:
+                uname = raw_name.strip()
+                if not uname:
+                    continue
+                row = self.conn.execute(
+                    "SELECT id, username FROM users WHERE username = ?", (uname,)
+                ).fetchone()
+                if row is None:
+                    skipped.append({"username": uname, "reason": "User not found"})
+                    continue
+                uid = int(row["id"])
+                if uid == acting_admin_id:
+                    skipped.append({"username": uname, "reason": "Cannot delete current admin account"})
+                    continue
+
+                # Cancel any active or stop orders cleanly before deleting user
+                active_orders = self.conn.execute(
+                    "SELECT id FROM orders WHERE user_id = ? AND status IN ('OPEN', 'PARTIAL', 'STOP_PENDING')",
+                    (uid,),
+                ).fetchall()
+                for ord_row in active_orders:
+                    self.cancel_order(uid, int(ord_row["id"]))
+
+                self.conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                self.conn.commit()
+                deleted.append(row["username"])
+        return {"deleted": deleted, "skipped": skipped}
+
     def get_user_portfolio(self, user_id: int) -> dict[str, Any]:
         with self._lock:
             user = self.conn.execute(
-                "SELECT id, username, cash_cents, reserved_cash_cents, created_at FROM users WHERE id = ?",
+                "SELECT id, username, email, is_admin, cash_cents, reserved_cash_cents, created_at FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
             if user is None:
@@ -318,6 +509,8 @@ class ExchangeService:
         return {
             "id": int(user["id"]),
             "username": user["username"],
+            "email": user["email"],
+            "is_admin": bool(user["is_admin"]),
             "cash_cents": cash_cents,
             "reserved_cash_cents": reserved_cash_cents,
             "available_cash_cents": cash_cents - reserved_cash_cents,
@@ -387,8 +580,8 @@ class ExchangeService:
                 sym = self._validate_symbol(symbol)
                 rows = self.conn.execute(
                     """
-                    SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                           quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                    SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                           quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                     FROM orders
                     WHERE user_id = ? AND symbol = ?
                     ORDER BY id DESC
@@ -399,8 +592,8 @@ class ExchangeService:
             else:
                 rows = self.conn.execute(
                     """
-                    SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                           quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                    SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                           quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                     FROM orders
                     WHERE user_id = ?
                     ORDER BY id DESC
@@ -409,24 +602,7 @@ class ExchangeService:
                     (user_id, limit),
                 ).fetchall()
 
-        return [
-            OrderEntry(
-                id=r["id"],
-                seq=r["seq"],
-                user_id=r["user_id"],
-                symbol=r["symbol"],
-                side=r["side"],
-                order_type=r["order_type"],
-                price_cents=r["price_cents"],
-                quantity=r["quantity"],
-                filled_qty=r["filled_qty"],
-                remaining_qty=r["remaining_qty"],
-                status=r["status"],
-                created_at=r["created_at"],
-                updated_at=r["updated_at"],
-            ).to_dict()
-            for r in rows
-        ]
+        return [self._row_to_order(r).to_dict() for r in rows]
 
     def place_order(
         self,
@@ -436,6 +612,8 @@ class ExchangeService:
         order_type: str,
         quantity: int,
         price_cents: int | None = None,
+        stop_price_cents: int | None = None,
+        disclosed_qty: int | None = None,
     ) -> dict[str, Any]:
         sym = self._validate_symbol(symbol)
         clean_side = side.strip().upper()
@@ -443,15 +621,25 @@ class ExchangeService:
 
         if clean_side not in ("BUY", "SELL"):
             raise ValidationError("Side must be BUY or SELL.")
-        if clean_type not in ("LIMIT", "MARKET"):
-            raise ValidationError("Order type must be LIMIT or MARKET.")
+        if clean_type not in ("LIMIT", "MARKET", "STOP_LIMIT"):
+            raise ValidationError("Order type must be LIMIT, MARKET, or STOP_LIMIT.")
         if quantity <= 0:
             raise ValidationError("Quantity must be a positive integer.")
-        if clean_type == "LIMIT":
+
+        if clean_type in ("LIMIT", "STOP_LIMIT"):
             if price_cents is None or price_cents <= 0:
-                raise ValidationError("Limit orders require a positive price.")
+                raise ValidationError(f"{clean_type} orders require a positive limit price.")
+            if disclosed_qty is not None and (disclosed_qty <= 0 or disclosed_qty > quantity):
+                raise ValidationError("Disclosed quantity must be between 1 and total order quantity.")
         else:
             price_cents = None
+            disclosed_qty = None
+
+        if clean_type == "STOP_LIMIT":
+            if stop_price_cents is None or stop_price_cents <= 0:
+                raise ValidationError("STOP_LIMIT orders require a positive stop trigger price.")
+        else:
+            stop_price_cents = None
 
         with self._lock:
             book = self.books[sym]
@@ -469,7 +657,7 @@ class ExchangeService:
             avail_cash = int(user_row["cash_cents"]) - int(user_row["reserved_cash_cents"])
             avail_shares = int(pos_row["shares"]) - int(pos_row["reserved_shares"]) if pos_row else 0
 
-            if clean_type == "LIMIT":
+            if clean_type in ("LIMIT", "STOP_LIMIT"):
                 assert price_cents is not None
                 if clean_side == "BUY":
                     needed_cash = price_cents * quantity
@@ -505,8 +693,8 @@ class ExchangeService:
             self._next_seq += 1
 
             try:
-                # Reserve funds/shares for LIMIT orders up front
-                if clean_type == "LIMIT":
+                # Reserve funds/shares for LIMIT and STOP_LIMIT orders up front
+                if clean_type in ("LIMIT", "STOP_LIMIT"):
                     assert price_cents is not None
                     if clean_side == "BUY":
                         self.conn.execute(
@@ -519,14 +707,29 @@ class ExchangeService:
                             (quantity, user_id, sym),
                         )
 
+                initial_status = "STOP_PENDING" if clean_type == "STOP_LIMIT" else "OPEN"
                 cur = self.conn.execute(
                     """
                     INSERT INTO orders (
-                        seq, user_id, symbol, side, order_type, price_cents,
-                        quantity, filled_qty, remaining_qty, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'OPEN', ?, ?)
+                        seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                        quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                     """,
-                    (seq, user_id, sym, clean_side, clean_type, price_cents, quantity, quantity, now, now),
+                    (
+                        seq,
+                        user_id,
+                        sym,
+                        clean_side,
+                        clean_type,
+                        price_cents,
+                        stop_price_cents,
+                        quantity,
+                        disclosed_qty,
+                        quantity,
+                        initial_status,
+                        now,
+                        now,
+                    ),
                 )
                 order_id = int(cur.lastrowid)
                 order = OrderEntry(
@@ -537,15 +740,41 @@ class ExchangeService:
                     side=clean_side,
                     order_type=clean_type,
                     price_cents=price_cents,
+                    stop_price_cents=stop_price_cents,
                     quantity=quantity,
+                    disclosed_qty=disclosed_qty,
                     filled_qty=0,
                     remaining_qty=quantity,
-                    status="OPEN",
+                    status=initial_status,
                     created_at=now,
                     updated_at=now,
                 )
 
-                trades = self._match_order(book, order, now)
+                trades: list[dict[str, Any]] = []
+                if clean_type == "STOP_LIMIT":
+                    assert stop_price_cents is not None
+                    last_row = self.conn.execute(
+                        "SELECT price_cents FROM trades WHERE symbol = ? ORDER BY id DESC LIMIT 1",
+                        (sym,),
+                    ).fetchone()
+                    last_px = int(last_row["price_cents"]) if last_row else None
+                    already_triggered = last_px is not None and (
+                        (clean_side == "BUY" and last_px >= stop_price_cents)
+                        or (clean_side == "SELL" and last_px <= stop_price_cents)
+                    )
+                    if already_triggered:
+                        order.order_type = "LIMIT"
+                        order.status = "OPEN"
+                        self.conn.execute(
+                            "UPDATE orders SET order_type = 'LIMIT', status = 'OPEN' WHERE id = ?",
+                            (order.id,),
+                        )
+                        trades = self._match_with_stops(book, order, now)
+                    else:
+                        book.add_stop_order(order)
+                else:
+                    trades = self._match_with_stops(book, order, now)
+
                 self.conn.commit()
             except Exception:
                 self.conn.rollback()
@@ -553,6 +782,34 @@ class ExchangeService:
                 raise
 
             return {"order": order.to_dict(), "trades": trades}
+
+    def _match_with_stops(self, book: SymbolOrderBook, incoming: OrderEntry, now: str) -> list[dict[str, Any]]:
+        all_trades = self._match_order(book, incoming, now)
+        idx = 0
+        while idx < len(all_trades):
+            exec_px = int(all_trades[idx]["price_cents"])
+            idx += 1
+            triggered = [
+                so
+                for so in sorted(book.stop_orders.values(), key=lambda o: o.seq)
+                if so.stop_price_cents is not None
+                and (
+                    (so.side == "BUY" and exec_px >= so.stop_price_cents)
+                    or (so.side == "SELL" and exec_px <= so.stop_price_cents)
+                )
+            ]
+            for stop_order in triggered:
+                book.remove_stop_order(stop_order.id)
+                stop_order.order_type = "LIMIT"
+                stop_order.status = "OPEN"
+                stop_order.updated_at = now
+                self.conn.execute(
+                    "UPDATE orders SET order_type = 'LIMIT', status = 'OPEN', updated_at = ? WHERE id = ?",
+                    (now, stop_order.id),
+                )
+                more_trades = self._match_order(book, stop_order, now)
+                all_trades.extend(more_trades)
+        return all_trades
 
     def _match_order(self, book: SymbolOrderBook, incoming: OrderEntry, now: str) -> list[dict[str, Any]]:
         executed_trades: list[dict[str, Any]] = []
@@ -763,8 +1020,8 @@ class ExchangeService:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                       quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                       quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                 FROM orders WHERE id = ?
                 """,
                 (order_id,),
@@ -773,7 +1030,7 @@ class ExchangeService:
                 raise NotFoundError("Order not found.")
             if int(row["user_id"]) != user_id:
                 raise ForbiddenError("You can only cancel your own orders.")
-            if row["status"] not in ("OPEN", "PARTIAL"):
+            if row["status"] not in ("OPEN", "PARTIAL", "STOP_PENDING"):
                 raise ValidationError(f"Cannot cancel an order with status {row['status']}.")
 
             sym = row["symbol"]
@@ -799,6 +1056,7 @@ class ExchangeService:
                     (now, order_id),
                 )
                 book.remove_resting(order_id)
+                book.remove_stop_order(order_id)
                 self.conn.commit()
             except Exception:
                 self.conn.rollback()
@@ -807,27 +1065,13 @@ class ExchangeService:
 
             updated = self.conn.execute(
                 """
-                SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                       quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                       quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                 FROM orders WHERE id = ?
                 """,
                 (order_id,),
             ).fetchone()
-            return OrderEntry(
-                id=updated["id"],
-                seq=updated["seq"],
-                user_id=updated["user_id"],
-                symbol=updated["symbol"],
-                side=updated["side"],
-                order_type=updated["order_type"],
-                price_cents=updated["price_cents"],
-                quantity=updated["quantity"],
-                filled_qty=updated["filled_qty"],
-                remaining_qty=updated["remaining_qty"],
-                status=updated["status"],
-                created_at=updated["created_at"],
-                updated_at=updated["updated_at"],
-            ).to_dict()
+            return self._row_to_order(updated).to_dict()
 
     def modify_order(
         self,
@@ -846,8 +1090,8 @@ class ExchangeService:
         with self._lock:
             row = self.conn.execute(
                 """
-                SELECT id, seq, user_id, symbol, side, order_type, price_cents,
-                       quantity, filled_qty, remaining_qty, status, created_at, updated_at
+                SELECT id, seq, user_id, symbol, side, order_type, price_cents, stop_price_cents,
+                       quantity, disclosed_qty, filled_qty, remaining_qty, status, created_at, updated_at
                 FROM orders WHERE id = ?
                 """,
                 (order_id,),
@@ -952,7 +1196,7 @@ class ExchangeService:
                     """,
                     (new_seq, target_price, target_total_qty, target_rem, now, order_id),
                 )
-                trades = self._match_order(book, order, now)
+                trades = self._match_with_stops(book, order, now)
                 self.conn.commit()
                 return {"order": order.to_dict(), "trades": trades}
             except Exception:

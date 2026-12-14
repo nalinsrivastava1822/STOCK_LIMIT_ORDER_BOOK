@@ -163,6 +163,13 @@
   const authHeading = document.getElementById("auth-heading");
   const modeLoginBtn = document.getElementById("mode-login-btn");
   const modeRegisterBtn = document.getElementById("mode-register-btn");
+  const modeResetBtn = document.getElementById("mode-reset-btn");
+  const authEmailField = document.getElementById("auth-email-field");
+  const authEmailInput = document.getElementById("auth-email");
+  const authTokenField = document.getElementById("auth-token-field");
+  const authResetTokenInput = document.getElementById("auth-reset-token");
+  const issueResetTokenBtn = document.getElementById("issue-reset-token-btn");
+  const authPasswordLabel = document.getElementById("auth-password-label");
   const authPasswordInput = document.getElementById("auth-password");
   const togglePasswordBtn = document.getElementById("toggle-auth-password");
   const authSubmitBtn = document.getElementById("auth-submit-btn");
@@ -172,8 +179,12 @@
   const orderForm = document.getElementById("order-form");
   const ticketSymbolPill = document.getElementById("ticket-symbol-pill");
   const priceField = document.getElementById("price-field");
+  const stopPriceField = document.getElementById("stop-price-field");
+  const disclosedField = document.getElementById("disclosed-field");
   const orderPriceInput = document.getElementById("order-price");
+  const orderStopPriceInput = document.getElementById("order-stop-price");
   const orderQtyInput = document.getElementById("order-qty");
+  const orderDisclosedInput = document.getElementById("order-disclosed");
   const orderSubmitBtn = document.getElementById("order-submit-btn");
   const orderFeedback = document.getElementById("order-feedback");
 
@@ -185,9 +196,16 @@
 
   const asksTbody = document.getElementById("asks-tbody");
   const bidsTbody = document.getElementById("bids-tbody");
+  const tradeSparklineHost = document.getElementById("trade-sparkline-host");
   const tradesTbody = document.getElementById("trades-tbody");
   const myOrdersCard = document.getElementById("my-orders-card");
   const myOrdersTbody = document.getElementById("my-orders-tbody");
+
+  const adminCard = document.getElementById("admin-card");
+  const bulkCreateForm = document.getElementById("bulk-create-form");
+  const bulkDeleteForm = document.getElementById("bulk-delete-form");
+  const adminFeedback = document.getElementById("admin-feedback");
+  const adminUsersTbody = document.getElementById("admin-users-tbody");
 
   const modifyDialog = document.getElementById("modify-dialog");
   const modifyForm = document.getElementById("modify-form");
@@ -274,9 +292,12 @@
       return;
     }
 
+    const maxQty = Math.max(1, ...levels.map((l) => Number(l.quantity || 0)));
     levels.forEach((lvl) => {
       const tr = document.createElement("tr");
-      tr.className = "book-row";
+      const pct = Math.min(100, Math.round((Number(lvl.quantity || 0) / maxQty) * 100));
+      tr.className = `book-row ${sideClass === "ask" ? "book-row-ask" : "book-row-bid"}`;
+      tr.style.setProperty("--depth-pct", `${pct}%`);
       tr.title = "Click to fill limit price";
       tr.addEventListener("click", () => {
         const limitRadio = document.getElementById("type-limit");
@@ -303,7 +324,42 @@
     });
   }
 
+  function renderTradeSparkline(trades) {
+    tradeSparklineHost.replaceChildren();
+    if (!trades || trades.length < 2) return;
+    const ordered = [...trades].reverse();
+    const prices = ordered.map((t) => Number(t.price));
+    const minP = Math.min(...prices);
+    const maxP = Math.max(...prices);
+    const span = Math.max(0.01, maxP - minP);
+    const w = 320;
+    const h = 72;
+    const pad = 8;
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", `Recent trade prices from ${minP.toFixed(2)} to ${maxP.toFixed(2)}`);
+
+    const d = prices
+      .map((p, i) => {
+        const x = pad + (i / (prices.length - 1)) * (w - pad * 2);
+        const y = h - pad - ((p - minP) / span) * (h - pad * 2);
+        return `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "2");
+    svg.append(path);
+    tradeSparklineHost.append(svg);
+  }
+
   function renderTrades(trades) {
+    renderTradeSparkline(trades);
     tradesTbody.replaceChildren();
     if (!trades.length) {
       const tr = document.createElement("tr");
@@ -344,10 +400,14 @@
     orderCard.hidden = !loggedIn;
     portfolioCard.hidden = !loggedIn;
     myOrdersCard.hidden = !loggedIn;
+    adminCard.hidden = !(loggedIn && user.is_admin);
 
     if (!loggedIn) return;
 
-    userNameLabel.textContent = user.username;
+    userNameLabel.textContent = user.is_admin ? `${user.username} (Admin)` : user.username;
+    if (user.is_admin) {
+      refreshAdminPanel();
+    }
     cashAvailableEl.textContent = fmtUsd(user.available_cash);
     cashReservedEl.textContent = fmtUsd(user.reserved_cash);
     cashTotalEl.textContent = fmtUsd(user.cash);
@@ -412,7 +472,7 @@
       tdStatus.append(tag);
 
       const tdActions = document.createElement("td");
-      if (order.status === "OPEN" || order.status === "PARTIAL") {
+      if (order.status === "OPEN" || order.status === "PARTIAL" || order.status === "STOP_PENDING") {
         const actionsWrap = document.createElement("div");
         actionsWrap.className = "row-actions";
 
@@ -513,19 +573,49 @@
   function setAuthMode(mode) {
     state.authMode = mode;
     const isRegister = mode === "register";
-    authHeading.textContent = isRegister ? "Create Account" : "Sign In";
-    authSubmitBtn.textContent = isRegister ? "Create Account" : "Sign in";
-    authForm.action = isRegister ? "/api/auth/register" : "/api/auth/login";
-    authPasswordInput.autocomplete = isRegister ? "new-password" : "current-password";
-    modeLoginBtn.classList.toggle("is-active", !isRegister);
+    const isReset = mode === "reset";
+    authHeading.textContent = isRegister ? "Create Account" : (isReset ? "Reset Password" : "Sign In");
+    authSubmitBtn.textContent = isRegister ? "Create Account" : (isReset ? "Reset Password" : "Sign in");
+    authForm.action = isRegister
+      ? "/api/auth/register"
+      : (isReset ? "/api/auth/reset-password" : "/api/auth/login");
+    authPasswordInput.autocomplete = isRegister || isReset ? "new-password" : "current-password";
+    authPasswordLabel.textContent = isReset ? "New Password *" : "Password *";
+
+    authEmailField.hidden = !isRegister;
+    authTokenField.hidden = !isReset;
+    authResetTokenInput.required = isReset;
+
+    modeLoginBtn.classList.toggle("is-active", mode === "login");
     modeRegisterBtn.classList.toggle("is-active", isRegister);
-    modeLoginBtn.setAttribute("aria-pressed", String(!isRegister));
+    modeResetBtn.classList.toggle("is-active", isReset);
+    modeLoginBtn.setAttribute("aria-pressed", String(mode === "login"));
     modeRegisterBtn.setAttribute("aria-pressed", String(isRegister));
+    modeResetBtn.setAttribute("aria-pressed", String(isReset));
     setFeedback(authFeedback, "", "");
   }
 
   modeLoginBtn.addEventListener("click", () => setAuthMode("login"));
   modeRegisterBtn.addEventListener("click", () => setAuthMode("register"));
+  modeResetBtn.addEventListener("click", () => setAuthMode("reset"));
+
+  issueResetTokenBtn.addEventListener("click", async () => {
+    const uname = document.getElementById("auth-username").value.trim();
+    if (!uname) {
+      setFeedback(authFeedback, "Enter your username first to issue a reset token.", "error");
+      return;
+    }
+    try {
+      const data = await apiFetch("/api/auth/request-reset", {
+        method: "POST",
+        body: JSON.stringify({ username: uname }),
+      });
+      authResetTokenInput.value = data.reset_token;
+      setFeedback(authFeedback, "Reset token issued (expires in 15 min). Enter your new password.", "success");
+    } catch (err) {
+      setFeedback(authFeedback, err.message, "error");
+    }
+  });
 
   togglePasswordBtn.addEventListener("click", () => {
     const showing = authPasswordInput.type === "text";
@@ -544,9 +634,30 @@
       return;
     }
 
+    if (state.authMode === "reset") {
+      authSubmitBtn.disabled = true;
+      try {
+        await apiFetch("/api/auth/reset-password", {
+          method: "POST",
+          body: JSON.stringify({
+            token: authResetTokenInput.value.trim(),
+            new_password: authPasswordInput.value,
+          }),
+        });
+        setAuthMode("login");
+        setFeedback(authFeedback, "Password reset complete. Sign in with your new password.", "success");
+      } catch (err) {
+        setFeedback(authFeedback, err.message, "error");
+      } finally {
+        authSubmitBtn.disabled = false;
+      }
+      return;
+    }
+
     const payload = {
       username: document.getElementById("auth-username").value.trim(),
       password: authPasswordInput.value,
+      email: state.authMode === "register" ? (authEmailInput.value.trim() || null) : null,
     };
     const endpoint = state.authMode === "register" ? "/api/auth/register" : "/api/auth/login";
     authSubmitBtn.disabled = true;
@@ -572,15 +683,26 @@
     const side = orderForm.querySelector('input[name="side"]:checked')?.value || "BUY";
     const orderType = orderForm.querySelector('input[name="order_type"]:checked')?.value || "LIMIT";
     const isMarket = orderType === "MARKET";
+    const isStopLimit = orderType === "STOP_LIMIT";
 
     priceField.hidden = isMarket;
     orderPriceInput.required = !isMarket;
+    stopPriceField.hidden = !isStopLimit;
+    orderStopPriceInput.required = isStopLimit;
+    disclosedField.hidden = isMarket;
+
     if (isMarket) {
       orderPriceInput.value = "";
+      orderDisclosedInput.value = "";
       syncFieldAria(orderPriceInput);
     }
+    if (!isStopLimit) {
+      orderStopPriceInput.value = "";
+      syncFieldAria(orderStopPriceInput);
+    }
 
-    orderSubmitBtn.textContent = `Submit ${side === "BUY" ? "Buy" : "Sell"} ${isMarket ? "Market" : "Limit"} Order`;
+    const typeLabel = isMarket ? "Market" : (isStopLimit ? "Stop-Limit" : "Limit");
+    orderSubmitBtn.textContent = `Submit ${side === "BUY" ? "Buy" : "Sell"} ${typeLabel} Order`;
     orderSubmitBtn.classList.toggle("is-buy", side === "BUY");
     orderSubmitBtn.classList.toggle("is-sell", side === "SELL");
   }
@@ -601,7 +723,10 @@
     const side = orderForm.querySelector('input[name="side"]:checked').value;
     const orderType = orderForm.querySelector('input[name="order_type"]:checked').value;
     const quantity = Number.parseInt(orderQtyInput.value.trim(), 10);
-    const price = orderType === "LIMIT" ? orderPriceInput.value.trim() : null;
+    const price = orderType === "MARKET" ? null : orderPriceInput.value.trim();
+    const stop_price = orderType === "STOP_LIMIT" ? orderStopPriceInput.value.trim() : null;
+    const disclosedRaw = orderDisclosedInput.value.trim();
+    const disclosed_qty = orderType !== "MARKET" && disclosedRaw ? Number.parseInt(disclosedRaw, 10) : null;
 
     orderSubmitBtn.disabled = true;
     try {
@@ -613,6 +738,8 @@
           order_type: orderType,
           quantity,
           price,
+          stop_price,
+          disclosed_qty,
         }),
       });
       renderPortfolio(data.user);
@@ -622,15 +749,75 @@
         orderFeedback,
         fillCount > 0
           ? `Order #${data.order.id} (${data.order.status}) executed ${fillCount} trade(s).`
-          : `Order #${data.order.id} resting on ${data.order.symbol} book.`,
+          : `Order #${data.order.id} (${data.order.status}) accepted on ${data.order.symbol}.`,
         "success"
       );
       orderQtyInput.value = "";
+      orderDisclosedInput.value = "";
     } catch (err) {
       setFeedback(orderFeedback, err.message, "error");
     } finally {
       orderSubmitBtn.disabled = false;
     }
+  });
+
+  async function refreshAdminPanel() {
+    if (!state.user?.is_admin) return;
+    try {
+      const data = await apiFetch("/api/admin/users");
+      adminUsersTbody.replaceChildren();
+      (data.users || []).forEach((u) => {
+        const tr = document.createElement("tr");
+        const cells = [
+          u.username,
+          u.is_admin ? "Admin" : "Trader",
+          fmtUsd(u.cash),
+          String(u.active_orders),
+        ];
+        cells.forEach((txt, idx) => {
+          const td = document.createElement("td");
+          if (idx >= 2) td.className = "num";
+          td.textContent = txt;
+          tr.append(td);
+        });
+        adminUsersTbody.append(tr);
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleAdminCsvUpload(formEl, url, fileInputId) {
+    setFeedback(adminFeedback, "", "");
+    const fileInput = document.getElementById(fileInputId);
+    if (!fileInput.files.length) return;
+    const fd = new FormData();
+    fd.append("file", fileInput.files[0]);
+    const res = await fetch(url, { method: "POST", body: fd, credentials: "same-origin" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setFeedback(adminFeedback, data.detail || "CSV action failed.", "error");
+      return;
+    }
+    const count = (data.created || data.deleted || []).length;
+    const skippedCount = (data.skipped || []).length;
+    setFeedback(
+      adminFeedback,
+      `Processed: ${count} succeeded, ${skippedCount} skipped.`,
+      "success"
+    );
+    formEl.reset();
+    await refreshAdminPanel();
+  }
+
+  bulkCreateForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    handleAdminCsvUpload(bulkCreateForm, "/api/admin/users/bulk-create", "bulk-create-file");
+  });
+
+  bulkDeleteForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    handleAdminCsvUpload(bulkDeleteForm, "/api/admin/users/bulk-delete", "bulk-delete-file");
   });
 
   async function handleCancelOrder(orderId) {

@@ -47,6 +47,7 @@ def create_session_token(user_id: int, username: str) -> str:
     payload: dict[str, Any] = {
         "uid": user_id,
         "usr": username,
+        "purpose": "session",
         "exp": int(time.time()) + SESSION_TTL_SECONDS,
     }
     body = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -66,6 +67,41 @@ def verify_session_token(token: str) -> dict[str, Any] | None:
         if not hmac.compare_digest(actual_sig, expected_sig):
             return None
         payload = json.loads(_b64url_decode(body).decode("utf-8"))
+        if payload.get("purpose", "session") != "session":
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def create_reset_token(user_id: int, username: str) -> str:
+    payload: dict[str, Any] = {
+        "uid": user_id,
+        "usr": username,
+        "purpose": "pw_reset",
+        "exp": int(time.time()) + 900,
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(get_session_secret().encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(sig)}"
+
+
+def verify_reset_token(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    try:
+        body, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(
+            get_session_secret().encode("utf-8"), body.encode("ascii"), hashlib.sha256
+        ).digest()
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+        if payload.get("purpose") != "pw_reset":
+            return None
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
         return payload
