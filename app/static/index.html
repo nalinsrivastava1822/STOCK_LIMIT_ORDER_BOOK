@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>EquiBook — Stock Limit Order Book</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">EB</span>
+      <div>
+        <h1>EquiBook</h1>
+        <p class="subtitle">Price-Time Priority Limit Order Book</p>
+      </div>
+    </div>
+
+    <nav class="symbol-nav" aria-label="Stock symbols">
+      <div id="symbol-tabs" class="symbol-tabs" role="tablist" aria-label="Select ticker"></div>
+    </nav>
+
+    <div class="header-status">
+      <span id="ws-status" class="status-pill status-connecting" role="status" aria-live="polite">Connecting…</span>
+      <div id="user-badge" class="user-badge" hidden>
+        <span id="user-name-label" class="user-name"></span>
+        <button id="logout-btn" type="button" class="btn btn-secondary btn-sm">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="market-strip" aria-label="Market summary">
+    <div class="metric">
+      <span class="metric-label">Symbol</span>
+      <strong id="metric-symbol" class="metric-value">AAPL</strong>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Last Trade</span>
+      <strong id="metric-last" class="metric-value">—</strong>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Best Bid</span>
+      <strong id="metric-bid" class="metric-value bid-text">—</strong>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Best Ask</span>
+      <strong id="metric-ask" class="metric-value ask-text">—</strong>
+    </div>
+    <div class="metric">
+      <span class="metric-label">Spread</span>
+      <strong id="metric-spread" class="metric-value">—</strong>
+    </div>
+    <div class="metric-actions">
+      <a id="export-book-link" class="btn btn-secondary btn-sm" href="/api/export/orderbook/AAPL.csv">Export Book CSV</a>
+      <a id="export-trades-link" class="btn btn-secondary btn-sm" href="/api/export/trades/AAPL.csv">Export Trades CSV</a>
+    </div>
+  </section>
+
+  <main class="workspace-grid">
+    <!-- Column 1: Account & Order Ticket -->
+    <section class="panel-stack" aria-label="Account and order entry">
+      <article id="auth-card" class="card">
+        <div class="card-header">
+          <h2 id="auth-heading">Account Access</h2>
+          <div class="mode-switch" role="group" aria-label="Authentication mode">
+            <button id="mode-login-btn" type="button" class="btn btn-tab is-active" aria-pressed="true">Sign in</button>
+            <button id="mode-register-btn" type="button" class="btn btn-tab" aria-pressed="false">Create account</button>
+          </div>
+        </div>
+
+        <form id="auth-form" action="/api/auth/login" method="POST" aria-labelledby="auth-heading" novalidate>
+          <div class="field">
+            <label for="auth-username">Username <span aria-hidden="true">*</span></label>
+            <span id="auth-username-hint" class="hint">3–32 characters (letters, numbers, _ or -)</span>
+            <input
+              type="text"
+              id="auth-username"
+              name="username"
+              required
+              minlength="3"
+              maxlength="32"
+              pattern="[A-Za-z0-9_-]{3,32}"
+              autocomplete="username"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              enterkeyhint="next"
+              aria-describedby="auth-username-hint"
+              aria-invalid="false"
+              data-error="auth-username-error"
+            >
+            <div id="auth-username-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter 3–32 characters using letters, numbers, underscores, or hyphens.
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="auth-password">Password <span aria-hidden="true">*</span></label>
+            <span id="auth-password-hint" class="hint">At least 8 characters.</span>
+            <div class="password-row">
+              <input
+                type="password"
+                id="auth-password"
+                name="password"
+                required
+                minlength="8"
+                maxlength="128"
+                autocomplete="current-password"
+                enterkeyhint="done"
+                aria-describedby="auth-password-hint"
+                aria-invalid="false"
+                data-error="auth-password-error"
+              >
+              <button
+                id="toggle-auth-password"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-pressed="false"
+                aria-label="Show password"
+              >Show</button>
+            </div>
+            <div id="auth-password-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Password must be at least 8 characters long.
+            </div>
+          </div>
+
+          <div id="auth-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+          <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">Sign in</button>
+        </form>
+      </article>
+
+      <article id="order-card" class="card" hidden>
+        <div class="card-header">
+          <h2 id="order-heading">Place Order</h2>
+          <span id="ticket-symbol-pill" class="symbol-pill">AAPL</span>
+        </div>
+
+        <form id="order-form" action="/api/orders" method="POST" aria-labelledby="order-heading" novalidate>
+          <fieldset class="segmented-fieldset">
+            <legend>Side</legend>
+            <div class="segmented-options">
+              <input type="radio" id="side-buy" name="side" value="BUY" checked>
+              <label for="side-buy" class="seg-label seg-buy">Buy</label>
+              <input type="radio" id="side-sell" name="side" value="SELL">
+              <label for="side-sell" class="seg-label seg-sell">Sell</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="segmented-fieldset">
+            <legend>Order Type</legend>
+            <div class="segmented-options">
+              <input type="radio" id="type-limit" name="order_type" value="LIMIT" checked>
+              <label for="type-limit" class="seg-label">Limit</label>
+              <input type="radio" id="type-market" name="order_type" value="MARKET">
+              <label for="type-market" class="seg-label">Market</label>
+            </div>
+          </fieldset>
+
+          <div id="price-field" class="field">
+            <label for="order-price">Limit Price (USD) <span aria-hidden="true">*</span></label>
+            <span id="order-price-hint" class="hint">Up to 2 decimal places (click book row to autofill)</span>
+            <input
+              type="text"
+              id="order-price"
+              name="price"
+              required
+              inputmode="decimal"
+              pattern="^\d+(\.\d{1,2})?$"
+              enterkeyhint="next"
+              aria-describedby="order-price-hint"
+              aria-invalid="false"
+              data-error="order-price-error"
+            >
+            <div id="order-price-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a positive dollar price with at most 2 decimals (e.g. 150.25).
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="order-qty">Quantity (Shares) <span aria-hidden="true">*</span></label>
+            <span id="order-qty-hint" class="hint">Positive whole number of shares</span>
+            <input
+              type="text"
+              id="order-qty"
+              name="quantity"
+              required
+              inputmode="numeric"
+              pattern="^[1-9]\d*$"
+              enterkeyhint="done"
+              aria-describedby="order-qty-hint"
+              aria-invalid="false"
+              data-error="order-qty-error"
+            >
+            <div id="order-qty-error" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a whole number of shares of 1 or more.
+            </div>
+          </div>
+
+          <div id="order-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+          <button id="order-submit-btn" type="submit" class="btn btn-primary btn-block">Submit Buy Order</button>
+        </form>
+      </article>
+
+      <article id="portfolio-card" class="card" hidden>
+        <div class="card-header">
+          <h2>Portfolio</h2>
+        </div>
+        <div class="cash-summary">
+          <div>
+            <span class="metric-label">Available Cash</span>
+            <strong id="cash-available" class="metric-value">$0.00</strong>
+          </div>
+          <div>
+            <span class="metric-label">Reserved</span>
+            <strong id="cash-reserved" class="metric-value">$0.00</strong>
+          </div>
+          <div>
+            <span class="metric-label">Total Cash</span>
+            <strong id="cash-total" class="metric-value">$0.00</strong>
+          </div>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="positions-caption" class="table-wrapper compact-table">
+          <table class="data-table positions-table">
+            <caption id="positions-caption" class="visually-hidden">Share holdings by symbol</caption>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th class="num">Available</th>
+                <th class="num">Reserved</th>
+                <th class="num">Total</th>
+              </tr>
+            </thead>
+            <tbody id="positions-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- Column 2: Live Order Book Depth -->
+    <section class="card orderbook-card" aria-label="Live order book">
+      <div class="card-header">
+        <h2>Order Book Depth</h2>
+        <span class="hint">Price-Time Priority (L2)</span>
+      </div>
+
+      <div class="book-split">
+        <div>
+          <h3 id="asks-heading" class="book-side-title ask-text">Asks (Sell)</h3>
+          <div tabindex="0" role="region" aria-labelledby="asks-heading" class="table-wrapper book-wrapper">
+            <table class="data-table book-table asks-table">
+              <thead>
+                <tr>
+                  <th>Price</th>
+                  <th class="num">Shares</th>
+                  <th class="num">Orders</th>
+                </tr>
+              </thead>
+              <tbody id="asks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="spread-banner" aria-label="Inside market">
+          <span>Inside Spread</span>
+          <strong id="book-spread-inline">—</strong>
+        </div>
+
+        <div>
+          <h3 id="bids-heading" class="book-side-title bid-text">Bids (Buy)</h3>
+          <div tabindex="0" role="region" aria-labelledby="bids-heading" class="table-wrapper book-wrapper">
+            <table class="data-table book-table bids-table">
+              <thead>
+                <tr>
+                  <th>Price</th>
+                  <th class="num">Shares</th>
+                  <th class="num">Orders</th>
+                </tr>
+              </thead>
+              <tbody id="bids-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 3: Recent Trades & User Orders -->
+    <section class="panel-stack" aria-label="Trade tape and personal orders">
+      <article class="card">
+        <div class="card-header">
+          <h2 id="trades-heading">Recent Trades</h2>
+          <span class="hint">Real-time feed</span>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="trades-heading" class="table-wrapper">
+          <table class="data-table trades-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th class="num">Price</th>
+                <th class="num">Qty</th>
+              </tr>
+            </thead>
+            <tbody id="trades-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article id="my-orders-card" class="card" hidden>
+        <div class="card-header">
+          <h2 id="my-orders-heading">My Orders</h2>
+          <span class="hint">Active &amp; recent</span>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="my-orders-heading" class="table-wrapper">
+          <table class="data-table my-orders-table">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Type</th>
+                <th class="num">Price</th>
+                <th class="num">Filled/Qty</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="my-orders-tbody"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- Native modal dialog for modifying an active limit order -->
+  <dialog id="modify-dialog" class="modal-dialog" aria-labelledby="modify-title">
+    <form id="modify-form" method="dialog" novalidate>
+      <div class="card-header">
+        <h2 id="modify-title">Modify Limit Order</h2>
+        <button id="modify-close-btn" type="button" class="btn btn-secondary btn-sm" aria-label="Close dialog">Close</button>
+      </div>
+      <p id="modify-order-meta" class="hint"></p>
+
+      <div class="field">
+        <label for="modify-price">New Limit Price (USD) <span aria-hidden="true">*</span></label>
+        <input
+          type="text"
+          id="modify-price"
+          name="price"
+          required
+          inputmode="decimal"
+          pattern="^\d+(\.\d{1,2})?$"
+          aria-invalid="false"
+          data-error="modify-price-error"
+        >
+        <div id="modify-price-error" class="error-msg">
+          <span role="img" aria-label="Error">!</span> Enter a valid positive price (e.g. 152.50).
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="modify-qty">New Total Quantity <span aria-hidden="true">*</span></label>
+        <input
+          type="text"
+          id="modify-qty"
+          name="quantity"
+          required
+          inputmode="numeric"
+          pattern="^[1-9]\d*$"
+          aria-invalid="false"
+          data-error="modify-qty-error"
+        >
+        <div id="modify-qty-error" class="error-msg">
+          <span role="img" aria-label="Error">!</span> Enter a whole number greater than filled shares.
+        </div>
+      </div>
+
+      <div id="modify-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+      <div class="dialog-actions">
+        <button id="modify-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="modify-save-btn" type="submit" class="btn btn-primary">Save Changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <footer class="footer">
+    <p>EquiBook &mdash; Built by Nalin &middot; In-process FastAPI + WebSocket + SQLite matching engine</p>
+  </footer>
+</body>
+</html>
